@@ -1,5 +1,5 @@
 -- ╔══════════════════════════════════════════════╗
--- ║  GOD FX v6.2 | Dashboard horizontal          ║
+-- ║  GOD FX v6.3 | Dashboard horizontal          ║
 -- ║  Efectos · Color · Enfoque · Zoom · Cámara   ║
 -- ║  Chroma B/W · Minimizable · Mobile Friendly  ║
 -- ╚══════════════════════════════════════════════╝
@@ -261,7 +261,8 @@ end
 --  ESTADO
 -- ──────────────────────────────────────────
 local S = {
-    motion = { on = false, intensity = 50, smooth = 50, max = 20 },
+    motion = { on = false, mode = "full", intensity = 50, smooth = 50, max = 20,
+               radial = 60, lines = 50, vignette = 35, twist = 60, fov = 8, thresh = 14 },
     blur   = { on = false, size = 12 },
     dof    = { on = false, auto = true, offset = 0, focus = 30, radius = 20, near = 0.3, far = 0.5 },
     zoom   = { on = false, amount = 3, smooth = 60, floating = true, hold = false, active = false },
@@ -502,9 +503,19 @@ end
 LOAD.step(28, "Cargando cámara...")
 local zoomAlpha, baseFOV, zooming = 0, 70, false
 local camS = { rot = nil, focus = nil, raw = nil, out = nil }
-local fx   = { look = nil, pos = nil, mSize = 0, sSize = 0, dof = nil }
+local fx   = {
+    look = nil, pos = nil, cf = nil, mSize = 0, sSize = 0, dof = nil,
+    vN = 0, rN = 0, yawN = 0, pitchN = 0,      -- factores de movimiento (0..1)
+    kick = 0, kickApplied = 0,                 -- impulso de FOV
+}
+
+-- Suavizado con ataque rápido y caída ajustable
+local function ease(cur, tgt, dt, rel)
+    return cur + (tgt - cur) * (1 - math.exp(-dt * (tgt > cur and 20 or rel)))
+end
 local posActive = false
 local updateRays   -- se define en la sección de rayos
+local updateMB     -- capas de motion blur (se define más abajo)
 
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -614,19 +625,45 @@ RunService:BindToRenderStep("GodFXPost", Enum.RenderPriority.Camera.Value + 1, f
         camS.rot, camS.focus, camS.raw, camS.out = nil, nil, nil, nil
     end
 
-    -- 2) ZOOM
+    -- 1.5) MEDICIÓN DE MOVIMIENTO (cámara ya suavizada) para el Motion Blur
+    local cf     = cam.CFrame
+    local M      = S.motion
+    local master = M.intensity / 50
+    local spdM, yawM, pitchM = 0, 0, 0
+    if fx.cf then
+        spdM = (cf.Position - fx.cf.Position).Magnitude / dt
+        local lv = fx.cf:VectorToObjectSpace(cf.LookVector)
+        yawM   = math.atan2(lv.X, -lv.Z) / dt
+        pitchM = math.asin(math.clamp(lv.Y, -1, 1)) / dt
+    end
+    if spdM > 600 then spdM = 0 end   -- teletransporte: se ignora
+    local angM = math.sqrt(yawM * yawM + pitchM * pitchM)
+
+    local useSpeed = M.on and (M.mode == "full" or M.mode == "speed")
+    local useRot   = M.on and (M.mode == "full" or M.mode == "rot")
+    local relRate  = 14 - M.smooth * 0.11
+    fx.vN     = ease(fx.vN,     useSpeed and math.clamp((spdM - M.thresh) / 100, 0, 1) or 0, dt, relRate)
+    fx.rN     = ease(fx.rN,     useRot and math.clamp(angM / 4, 0, 1) or 0, dt, relRate)
+    fx.yawN   = ease(fx.yawN,   useRot and math.clamp(math.abs(yawM) / 4, 0, 1) or 0, dt, relRate)
+    fx.pitchN = ease(fx.pitchN, useRot and math.clamp(math.abs(pitchM) / 4, 0, 1) or 0, dt, relRate)
+
+    -- 2) ZOOM (+ impulso de FOV del Motion Blur)
     local want = (S.zoom.on and S.zoom.active) and 1 or 0
     zoomAlpha += (want - zoomAlpha) * (1 - math.exp(-dt * (24 - S.zoom.smooth * 0.2)))
+    if not zooming then baseFOV = cam.FieldOfView - fx.kickApplied end
+    local kickT = (M.on and M.fov > 0) and (M.fov * fx.vN * math.min(master, 2)) or 0
+    fx.kick += (kickT * (1 - zoomAlpha) - fx.kick) * (1 - math.exp(-dt * 6))
     if want == 0 and zoomAlpha < 0.002 then
         zoomAlpha = 0
-        if zooming then cam.FieldOfView = baseFOV; zooming = false end
-        baseFOV = cam.FieldOfView
+        zooming = false
+        cam.FieldOfView = baseFOV + fx.kick
     else
-        if not zooming then baseFOV = cam.FieldOfView; zooming = true end
+        zooming = true
         local half   = math.rad(baseFOV / 2)
         local target = math.deg(2 * math.atan(math.tan(half) / S.zoom.amount))
-        cam.FieldOfView = baseFOV + (target - baseFOV) * zoomAlpha
+        cam.FieldOfView = baseFOV + (target - baseFOV) * zoomAlpha + fx.kick
     end
+    fx.kickApplied = fx.kick
 
     -- 3) DEPTH OF FIELD AUTOMÁTICO
     if S.dof.on and S.dof.auto then
@@ -638,33 +675,43 @@ RunService:BindToRenderStep("GodFXPost", Enum.RenderPriority.Camera.Value + 1, f
         fx.dof = nil
     end
 
-    -- 4) MOTION BLUR + desenfoque suave
-    local cf   = cam.CFrame
+    -- 4) MOTION BLUR: desenfoque global + capas de borde, y desenfoque de giro de cámara
     local look = cf.LookVector
-    if fx.look then
-        local ang = math.acos(math.clamp(look:Dot(fx.look), -1, 1)) / dt
-        local spd = (cf.Position - fx.pos).Magnitude / dt
-
-        if S.motion.on then
-            local t = math.clamp((ang * 3 + spd * 0.08) * (S.motion.intensity / 50), 0, S.motion.max)
-            fx.mSize += (t - fx.mSize) * (1 - math.exp(-dt * (22 - S.motion.smooth * 0.2)))
-            motionFx.Enabled = true
-            motionFx.Size    = fx.mSize
+    if M.on then
+        local t
+        if M.mode == "classic" then
+            t = math.clamp((angM * 3 + spdM * 0.08) * master, 0, M.max)
         else
-            fx.mSize = 0
-            motionFx.Enabled = false
+            t = math.clamp((fx.rN * 0.9 + fx.vN * 0.6) * M.max * master, 0, M.max)
         end
+        fx.mSize += (t - fx.mSize) * (1 - math.exp(-dt * (22 - M.smooth * 0.2)))
+        motionFx.Enabled = true
+        motionFx.Size    = fx.mSize
+    else
+        fx.mSize = 0
+        motionFx.Enabled = false
+    end
 
-        if S.cam.on and S.cam.blur > 0 then
-            local t = math.clamp(ang * 0.6 * (S.cam.blur / 50), 0, 6)
-            fx.sSize += (t - fx.sSize) * (1 - math.exp(-dt * 18))
-            smoothFx.Size    = fx.sSize
-            smoothFx.Enabled = fx.sSize > 0.2
-        else
-            fx.sSize = 0
-            smoothFx.Enabled = false
+    if S.cam.on and S.cam.blur > 0 then
+        local t = math.clamp(angM * 0.6 * (S.cam.blur / 50), 0, 6)
+        fx.sSize += (t - fx.sSize) * (1 - math.exp(-dt * 18))
+        smoothFx.Size    = fx.sSize
+        smoothFx.Enabled = fx.sSize > 0.2
+    else
+        fx.sSize = 0
+        smoothFx.Enabled = false
+    end
+
+    if updateMB then
+        local velDir = (fx.cf and spdM > 1) and (cf.Position - fx.cf.Position).Unit or nil
+        local okM, errM = pcall(updateMB, dt, cam, velDir)
+        if not okM then
+            updateMB = nil
+            warn("[GOD FX] capas de motion blur desactivadas por un error: " .. tostring(errM))
         end
     end
+
+    fx.cf = cf
     fx.look, fx.pos = look, cf.Position
 
     -- 5) RAYOS DE LUZ (sol / luna)
@@ -682,7 +729,7 @@ end)
 -- ──────────────────────────────────────────
 LOAD.step(42, "Construyendo interfaz...")
 for _, g in ipairs(playerGui:GetChildren()) do
-    if g.Name == "GodFX_UI" or g.Name == "GodFX_Rays" then g:Destroy() end
+    if g.Name == "GodFX_UI" or g.Name == "GodFX_Rays" or g.Name == "GodFX_MB" then g:Destroy() end
 end
 
 local sg = Instance.new("ScreenGui")
@@ -966,6 +1013,221 @@ safe("rayos", function()
 end)
 
 -- ──────────────────────────────────────────
+--  MOTION BLUR: capas de borde (radial, líneas, viñeta y giro)
+-- ──────────────────────────────────────────
+local MBL = {}
+
+safe("motion blur (capas)", function()
+    local gui = Instance.new("ScreenGui")
+    gui.Name           = "GodFX_MB"
+    gui.ResetOnSpawn   = false
+    gui.IgnoreGuiInset = true
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.DisplayOrder   = -9
+    gui.Parent         = playerGui
+    MBL.gui = gui
+
+    local rng   = Random.new(23)
+    local WHITE = Color3.fromRGB(255, 255, 255)
+    local BLACK = Color3.fromRGB(0, 0, 0)
+
+    local function newLayer()
+        local f = Instance.new("Frame")
+        f.Size = UDim2.new(1, 0, 1, 0)
+        f.BackgroundTransparency = 1
+        f.BorderSizePixel = 0
+        f.Visible = false
+        f.Parent = gui
+        deco(f)
+        return f
+    end
+
+    -- 1) Radial: estrías que salen del punto de fuga y se ven sobre todo en los bordes
+    local radial = newLayer()
+    local foe = Instance.new("Frame")
+    foe.Size = UDim2.fromOffset(0, 0)
+    foe.BackgroundTransparency = 1
+    foe.BorderSizePixel = 0
+    foe.Parent = radial
+    deco(foe)
+
+    local soft, thin = {}, {}
+    local function streaks(list, n, wMin, wMax, aMin, aMax, lMin)
+        for i = 1, n do
+            local f = Instance.new("Frame")
+            f.AnchorPoint = Vector2.new(0, 0.5)
+            f.BackgroundColor3 = WHITE
+            f.BackgroundTransparency = 1
+            f.BorderSizePixel = 0
+            f.Rotation = (i - 1) * (360 / n) + rng:NextNumber(-6, 6)
+            f.Parent = foe
+            deco(f)
+            local c = Instance.new("UICorner")
+            c.CornerRadius = UDim.new(0.5, 0)
+            c.Parent = f
+            local g = Instance.new("UIGradient")
+            g.Transparency = NumberSequence.new({
+                NumberSequenceKeypoint.new(0,    1),
+                NumberSequenceKeypoint.new(0.28, 1),
+                NumberSequenceKeypoint.new(0.62, 0.72),
+                NumberSequenceKeypoint.new(1,    0.3),
+            })
+            g.Parent = f
+            table.insert(list, {
+                f = f,
+                w   = rng:NextNumber(wMin, wMax),
+                a   = rng:NextNumber(aMin, aMax),
+                len = rng:NextNumber(lMin, 1),
+                sp  = rng:NextNumber(2, 7),
+                ph  = rng:NextNumber(0, 6.28),
+            })
+        end
+    end
+    streaks(soft, 16, 26, 70, 0.10, 0.22, 0.7)   -- estelas anchas y suaves
+    streaks(thin, 22, 2, 7, 0.35, 0.80, 0.6)     -- líneas finas de velocidad
+
+    -- 2) Viñeta en los cuatro bordes
+    local vigLayer = newLayer()
+    local vig = {}
+    local function edge(anchor, pos, size, rot)
+        local f = Instance.new("Frame")
+        f.AnchorPoint = anchor
+        f.Position = pos
+        f.Size = size
+        f.BackgroundColor3 = BLACK
+        f.BackgroundTransparency = 1
+        f.BorderSizePixel = 0
+        f.Parent = vigLayer
+        deco(f)
+        local g = Instance.new("UIGradient")
+        g.Rotation = rot
+        g.Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0),
+            NumberSequenceKeypoint.new(1, 1),
+        })
+        g.Parent = f
+        table.insert(vig, f)
+    end
+    edge(Vector2.new(0, 0.5), UDim2.new(0, 0, 0.5, 0), UDim2.new(0.28, 0, 1, 0), 0)
+    edge(Vector2.new(1, 0.5), UDim2.new(1, 0, 0.5, 0), UDim2.new(0.28, 0, 1, 0), 180)
+    edge(Vector2.new(0.5, 0), UDim2.new(0.5, 0, 0, 0), UDim2.new(1, 0, 0.4, 0), 90)
+    edge(Vector2.new(0.5, 1), UDim2.new(0.5, 0, 1, 0), UDim2.new(1, 0, 0.4, 0), 270)
+
+    -- 3) Estiramiento direccional al girar (horizontal = giro lateral, vertical = arriba/abajo)
+    local smearLayer = newLayer()
+    local barsH, barsV = {}, {}
+    local function bar(list, horizontal)
+        local f = Instance.new("Frame")
+        f.AnchorPoint = Vector2.new(0.5, 0.5)
+        f.BackgroundColor3 = WHITE
+        f.BackgroundTransparency = 1
+        f.BorderSizePixel = 0
+        if horizontal then
+            f.Size = UDim2.new(1.1, 0, 0, rng:NextNumber(3, 14))
+        else
+            f.Size = UDim2.new(0, rng:NextNumber(3, 14), 1.1, 0)
+        end
+        f.Parent = smearLayer
+        deco(f)
+        local g = Instance.new("UIGradient")
+        g.Rotation = horizontal and 0 or 90
+        g.Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0,   0.35),
+            NumberSequenceKeypoint.new(0.3, 1),
+            NumberSequenceKeypoint.new(0.7, 1),
+            NumberSequenceKeypoint.new(1,   0.35),
+        })
+        g.Parent = f
+        table.insert(list, {
+            f = f,
+            p  = rng:NextNumber(0.03, 0.97),
+            ph = rng:NextNumber(0, 6.28),
+            sp = rng:NextNumber(0.6, 2.2),
+            a  = rng:NextNumber(0.3, 0.8),
+        })
+    end
+    for _ = 1, 10 do bar(barsH, true) end
+    for _ = 1, 8  do bar(barsV, false) end
+
+    -- Tamaños de las estrías según la pantalla
+    local lastScr
+    local function layout(scr)
+        lastScr = scr
+        local len0 = math.max(scr.X, scr.Y) * 0.95
+        for _, st in ipairs(soft) do st.f.Size = UDim2.fromOffset(len0 * st.len, st.w) end
+        for _, st in ipairs(thin) do st.f.Size = UDim2.fromOffset(len0 * st.len, st.w) end
+    end
+
+    local t, foeX, foeY = 0, nil, nil
+
+    updateMB = function(dt, cam, velDir)
+        local M      = S.motion
+        local on     = M.on
+        local master = M.intensity / 50
+        local vN, rN = fx.vN, fx.rN
+
+        local radA = on and math.clamp(vN * (M.radial / 100) * master, 0, 1) or 0
+        local linA = on and math.clamp(vN * (M.lines / 100) * master, 0, 1) or 0
+        local vigA = on and math.clamp(math.max(vN, rN * 0.6) * (M.vignette / 100) * master, 0, 1) or 0
+        local twH  = on and math.clamp(fx.yawN   * (M.twist / 100) * master, 0, 1) or 0
+        local twV  = on and math.clamp(fx.pitchN * (M.twist / 100) * master, 0, 1) or 0
+
+        local showRad   = radA > 0.01 or linA > 0.01
+        local showVig   = vigA > 0.01
+        local showSmear = twH > 0.01 or twV > 0.01
+        radial.Visible     = showRad
+        vigLayer.Visible   = showVig
+        smearLayer.Visible = showSmear
+        if not (showRad or showVig or showSmear) then return end
+
+        t += dt
+        local scr = screenSize()
+        if scr ~= lastScr then layout(scr) end
+
+        if showRad then
+            -- El punto de fuga sigue hacia donde te mueves
+            local cx, cy = scr.X / 2, scr.Y / 2
+            local tx, ty = cx, cy
+            if velDir and vN > 0.02 then
+                local v = cam:WorldToViewportPoint(cam.CFrame.Position + velDir * 500)
+                if v.Z > 0 then
+                    tx = math.clamp(v.X, cx - scr.X * 0.3, cx + scr.X * 0.3)
+                    ty = math.clamp(v.Y, cy - scr.Y * 0.3, cy + scr.Y * 0.3)
+                end
+            end
+            if not foeX then foeX, foeY = cx, cy end
+            local k = 1 - math.exp(-dt * 8)
+            foeX += (tx - foeX) * k
+            foeY += (ty - foeY) * k
+            foe.Position = UDim2.fromOffset(foeX, foeY)
+
+            for _, st in ipairs(soft) do
+                st.f.BackgroundTransparency = 1 - radA * st.a * (0.75 + 0.25 * math.sin(t * st.sp + st.ph))
+            end
+            for _, st in ipairs(thin) do
+                st.f.BackgroundTransparency = 1 - linA * st.a * (0.6 + 0.4 * math.sin(t * st.sp + st.ph))
+            end
+        end
+
+        if showVig then
+            local tr = 1 - vigA * 0.75
+            for _, f in ipairs(vig) do f.BackgroundTransparency = tr end
+        end
+
+        if showSmear then
+            for _, b in ipairs(barsH) do
+                b.f.Position = UDim2.new(0.5, 0, b.p + math.sin(t * b.sp + b.ph) * 0.03, 0)
+                b.f.BackgroundTransparency = 1 - twH * b.a * 0.55
+            end
+            for _, b in ipairs(barsV) do
+                b.f.Position = UDim2.new(b.p + math.sin(t * b.sp + b.ph) * 0.03, 0, 0.5, 0)
+                b.f.BackgroundTransparency = 1 - twV * b.a * 0.55
+            end
+        end
+    end
+end)
+
+-- ──────────────────────────────────────────
 --  ARRASTRE
 -- ──────────────────────────────────────────
 local drags, sliders = {}, {}
@@ -1196,7 +1458,7 @@ do
     corner(fpill, 2)
     deco(fpill)
 
-    ver = text(sbFoot, "v6.2 · arrastra aquí", 10, C.DIM, Enum.Font.Gotham, Enum.TextXAlignment.Center)
+    ver = text(sbFoot, "v6.3 · arrastra aquí", 10, C.DIM, Enum.Font.Gotham, Enum.TextXAlignment.Center)
     ver.Position = UDim2.new(0, 0, 0.5, 2)
     ver.Size = UDim2.new(1, 0, 0, 14)
 
@@ -1656,14 +1918,36 @@ local UI = {}   -- setters para que los presets muevan los controles
 LOAD.step(72, "Página Efectos...")
 safe("página Efectos", function()
     local eL, eR = newPage("effects", "Efectos", "Motion blur y desenfoque de pantalla")
+    local edgeCard
 
-    local mb = card(eL, "Motion Blur", function(on) S.motion.on = on; refreshDots() end)
+    local mb = card(eL, "Motion Blur", function(on)
+        S.motion.on = on
+        if edgeCard then edgeCard.Visible = on end
+        refreshDots()
+    end)
+    note(mb, "Distorsión en los bordes al mover o girar la cámara.")
+    dropdown(mb, {
+        { id = "full",    label = "Completo" },
+        { id = "rot",     label = "Solo giro (Minecraft)" },
+        { id = "speed",   label = "Solo velocidad (NFS)" },
+        { id = "classic", label = "Clásico (solo blur)" },
+    }, S.motion.mode, function(id) S.motion.mode = id end)
     slider(mb, "Intensidad", 0, 100, S.motion.intensity, 1, 0, "%", function(v) S.motion.intensity = v end)
     slider(mb, "Máximo",     4, 40,  S.motion.max,       1, 0, "",  function(v) S.motion.max = v end)
     slider(mb, "Suavidad",   0, 100, S.motion.smooth,    1, 0, "%", function(v) S.motion.smooth = v end)
 
     local bl = card(eR, "Blur", function(on) S.blur.on = on; applyBlur(); refreshDots() end)
     slider(bl, "Tamaño", 0, 56, S.blur.size, 1, 0, "", function(v) S.blur.size = v; applyBlur() end)
+
+    local edge
+    edge, edgeCard = card(eR, "Bordes y velocidad", nil)
+    edgeCard.Visible = false
+    slider(edge, "Radial",        0, 100, S.motion.radial,   1, 0, "%",    function(v) S.motion.radial = v end)
+    slider(edge, "Líneas",        0, 100, S.motion.lines,    1, 0, "%",    function(v) S.motion.lines = v end)
+    slider(edge, "Viñeta",        0, 100, S.motion.vignette, 1, 0, "%",    function(v) S.motion.vignette = v end)
+    slider(edge, "Giro",          0, 100, S.motion.twist,    1, 0, "%",    function(v) S.motion.twist = v end)
+    slider(edge, "Impulso FOV",   0, 25,  S.motion.fov,      1, 0, "°",    function(v) S.motion.fov = v end)
+    slider(edge, "Umbral veloc.", 0, 60,  S.motion.thresh,   1, 0, " st/s", function(v) S.motion.thresh = v end)
 end)
 
 -- ──────────────────────────────────────────
@@ -2189,7 +2473,7 @@ do
 end
 
 if #errors > 0 then
-    ver.Text = "v6.2 · " .. #errors .. " error(es), ver consola"
+    ver.Text = "v6.3 · " .. #errors .. " error(es), ver consola"
 end
 
 -- ──────────────────────────────────────────
@@ -2201,6 +2485,7 @@ _G.GodFX_Cleanup = function()
         pcall(function() RunService:UnbindFromRenderStep(n) end)
     end
     local cam = workspace.CurrentCamera
+    if cam and fx.kickApplied ~= 0 then pcall(function() cam.FieldOfView = cam.FieldOfView - fx.kickApplied end) end
     if cam and zooming then cam.FieldOfView = baseFOV end
     if cam and posActive then
         local hum = getHumanoid()
@@ -2214,6 +2499,7 @@ _G.GodFX_Cleanup = function()
         if e then e:Destroy() end
     end
     pcall(function() if RAY.gui then RAY.gui:Destroy() end end)
+    pcall(function() if MBL.gui then MBL.gui:Destroy() end end)
     pcall(function()
         LOAD.done = true
         if LOAD.conn then LOAD.conn:Disconnect() end
@@ -2228,7 +2514,7 @@ LOAD.onDone = function()
     popIn(mainScale, baseScale)
 end
 
-print("[GOD FX v6.2] Cargado ✓" .. (#errors > 0 and (" con " .. #errors .. " error(es)") or ""))
+print("[GOD FX v6.3] Cargado ✓" .. (#errors > 0 and (" con " .. #errors .. " error(es)") or ""))
 
 LOAD.step(100, "Listo")
 LOAD.finish()
